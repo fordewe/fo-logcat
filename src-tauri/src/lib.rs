@@ -1,0 +1,157 @@
+use serde::Serialize;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter, State};
+
+#[derive(Default)]
+struct LogcatProcess(Mutex<Option<Child>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Device {
+    serial: String,
+    state: String,
+    model: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogEntry {
+    time: String,
+    pid: u32,
+    level: String,
+    tag: String,
+    message: String,
+    raw: String,
+}
+
+fn adb(args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("adb")
+        .args(args)
+        .output()
+        .map_err(|error| format!("Gagal menjalankan adb: {error}. Pastikan Android platform-tools terpasang dan ada di PATH."))
+}
+
+#[tauri::command]
+fn list_devices() -> Result<Vec<Device>, String> {
+    let output = adb(&["devices", "-l"])?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(text.lines().skip(1).filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let serial = fields.next()?;
+        let state = fields.next()?;
+        if serial.is_empty() { return None; }
+        let model = fields.find_map(|field| field.strip_prefix("model:").map(str::to_owned));
+        Some(Device { serial: serial.to_owned(), state: state.to_owned(), model })
+    }).collect())
+}
+
+#[tauri::command]
+fn list_packages(serial: String) -> Result<Vec<String>, String> {
+    let output = adb(&["-s", &serial, "shell", "pm", "list", "packages"])?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    let mut packages: Vec<String> = String::from_utf8_lossy(&output.stdout).lines()
+        .filter_map(|line| line.strip_prefix("package:"))
+        .map(str::to_owned)
+        .collect();
+    packages.sort_unstable();
+    Ok(packages)
+}
+
+#[tauri::command]
+fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess>) -> Result<(), String> {
+    let mut child_slot = process.0.lock().map_err(|_| "Status proses logcat rusak".to_owned())?;
+    if let Some(mut child) = child_slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let mut child = Command::new("adb")
+        .args(["-s", &serial, "logcat", "-v", "threadtime"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("Gagal memulai adb logcat: {error}"))?;
+    let stdout = child.stdout.take().ok_or_else(|| "Tidak dapat membaca output logcat".to_owned())?;
+    let stderr = child.stderr.take();
+    *child_slot = Some(child);
+    drop(child_slot);
+
+    std::thread::spawn(move || {
+        if let Some(stderr) = stderr {
+            let app_for_error = app.clone();
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    let message = line.trim().to_owned();
+                    if !message.is_empty() { let _ = app_for_error.emit("logcat-error", message); }
+                    line.clear();
+                }
+            });
+        }
+        let reader = BufReader::new(stdout);
+        let mut batch = Vec::with_capacity(100);
+        let mut last_emit = Instant::now();
+        for line in reader.lines() {
+            match line {
+                Ok(raw) => {
+                    if let Some(entry) = parse_log_line(raw) { batch.push(entry); }
+                    if batch.len() >= 100 || (!batch.is_empty() && last_emit.elapsed().as_millis() >= 50) {
+                        let _ = app.emit("log-batch", &batch);
+                        batch.clear();
+                        last_emit = Instant::now();
+                    }
+                }
+                Err(error) => { let _ = app.emit("logcat-error", error.to_string()); break; }
+            }
+        }
+        if !batch.is_empty() { let _ = app.emit("log-batch", batch); }
+    });
+    Ok(())
+}
+
+fn parse_log_line(raw: String) -> Option<LogEntry> {
+    let mut fields = raw.split_whitespace();
+    let date = fields.next()?;
+    let time = fields.next()?;
+    let pid = fields.next()?.parse().ok()?;
+    let _tid = fields.next()?;
+    let priority = fields.next()?;
+    let level = match priority {
+        "V" => "Verbose", "D" => "Debug", "I" => "Info", "W" => "Warn", "E" | "F" => "Error", _ => return None,
+    };
+    let header_end = raw.find(priority)? + priority.len();
+    let (tag, message) = raw[header_end..].trim().split_once(':')?;
+    Some(LogEntry { time: format!("{date} {time}"), pid, level: level.to_owned(), tag: tag.trim().to_owned(), message: message.trim().to_owned(), raw })
+}
+#[tauri::command]
+fn package_pids(serial: String, package: String) -> Result<Vec<u32>, String> {
+    let output = adb(&["-s", &serial, "shell", "pidof", &package])?;
+    if !output.status.success() { return Ok(Vec::new()); }
+    Ok(String::from_utf8_lossy(&output.stdout).split_whitespace().filter_map(|pid| pid.parse().ok()).collect())
+}
+
+
+#[tauri::command]
+fn stop_logcat(process: State<'_, LogcatProcess>) -> Result<(), String> {
+    let mut child_slot = process.0.lock().map_err(|_| "Status proses logcat rusak".to_owned())?;
+    if let Some(mut child) = child_slot.take() { let _ = child.kill(); let _ = child.wait(); }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(LogcatProcess::default())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
