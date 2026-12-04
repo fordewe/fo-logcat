@@ -9,6 +9,8 @@ Desktop Logcat viewer using Tauri 2, React, and Android Debug Bridge.
 - Android SDK Platform-Tools (`adb`) on `PATH`
 - Android device or emulator with USB debugging enabled and authorized
 
+Jika ADB tidak terdeteksi dari `PATH`, buka ⚙ **Settings** di aplikasi, pilih executable `adb` (`adb.exe` di Windows), lalu pilih file tersebut. Path disimpan lokal untuk aplikasi; gunakan **Reset to PATH** untuk kembali ke pencarian `PATH`.
+
 ## Run
 
 ```sh

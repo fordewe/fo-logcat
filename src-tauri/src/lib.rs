@@ -1,12 +1,16 @@
 use serde::Serialize;
 use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
+use sysinfo::{get_current_pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_store::StoreExt;
 
 #[derive(Default)]
 struct LogcatProcess(Mutex<Option<Child>>);
+struct ResourceSampler(Mutex<System>);
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,16 +31,47 @@ struct LogEntry {
     raw: String,
 }
 
-fn adb(args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new("adb")
-        .args(args)
-        .output()
-        .map_err(|error| format!("Gagal menjalankan adb: {error}. Pastikan Android platform-tools terpasang dan ada di PATH."))
+fn adb_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let store = app.store("settings.json").map_err(|error| error.to_string())?;
+    if let Some(path) = store.get("adbPath").and_then(|value| value.as_str().map(str::to_owned)) {
+        let path = PathBuf::from(path);
+        if !path.as_os_str().is_empty() { return Ok(path); }
+    }
+    Ok(PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" }))
+}
+
+fn adb(app: &AppHandle, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new(adb_path(app)?).args(args).output()
+        .map_err(|error| format!("Gagal menjalankan ADB: {error}. Atur lokasi adb di ⚙ Settings."))
 }
 
 #[tauri::command]
-fn list_devices() -> Result<Vec<Device>, String> {
-    let output = adb(&["devices", "-l"])?;
+fn set_adb_path(app: AppHandle, path: Option<String>) -> Result<(), String> {
+    if let Some(path) = path.as_deref() {
+        if !path.trim().is_empty() {
+            let output = Command::new(path).arg("version").output()
+                .map_err(|error| format!("File ADB tidak bisa dijalankan: {error}"))?;
+            if !output.status.success() { return Err("File yang dipilih bukan Android Debug Bridge yang valid".to_owned()); }
+        }
+    }
+    let store = app.store("settings.json").map_err(|error| error.to_string())?;
+    if let Some(path) = path.filter(|path| !path.trim().is_empty()) {
+        store.set("adbPath", path);
+    } else {
+        store.delete("adbPath");
+    }
+    store.save().map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn get_adb_path(app: AppHandle) -> Result<Option<String>, String> {
+    let store = app.store("settings.json").map_err(|error| error.to_string())?;
+    Ok(store.get("adbPath").and_then(|value| value.as_str().map(str::to_owned)))
+}
+
+#[tauri::command]
+fn list_devices(app: AppHandle) -> Result<Vec<Device>, String> {
+    let output = adb(&app, &["devices", "-l"])?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
@@ -52,8 +87,8 @@ fn list_devices() -> Result<Vec<Device>, String> {
 }
 
 #[tauri::command]
-fn list_packages(serial: String) -> Result<Vec<String>, String> {
-    let output = adb(&["-s", &serial, "shell", "pm", "list", "packages"])?;
+fn list_packages(app: AppHandle, serial: String) -> Result<Vec<String>, String> {
+    let output = adb(&app, &["-s", &serial, "shell", "pm", "list", "packages"])?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
     }
@@ -65,6 +100,7 @@ fn list_packages(serial: String) -> Result<Vec<String>, String> {
     Ok(packages)
 }
 
+
 #[tauri::command]
 fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess>) -> Result<(), String> {
     let mut child_slot = process.0.lock().map_err(|_| "Status proses logcat rusak".to_owned())?;
@@ -72,12 +108,12 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
         let _ = child.kill();
         let _ = child.wait();
     }
-    let mut child = Command::new("adb")
+    let mut child = Command::new(adb_path(&app)?)
         .args(["-s", &serial, "logcat", "-v", "threadtime"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("Gagal memulai adb logcat: {error}"))?;
+        .map_err(|error| format!("Gagal memulai adb logcat: {error}. Periksa lokasi ADB di Settings."))?;
     let stdout = child.stdout.take().ok_or_else(|| "Tidak dapat membaca output logcat".to_owned())?;
     let stderr = child.stderr.take();
     *child_slot = Some(child);
@@ -132,8 +168,8 @@ fn parse_log_line(raw: String) -> Option<LogEntry> {
     Some(LogEntry { time: format!("{date} {time}"), pid, level: level.to_owned(), tag: tag.trim().to_owned(), message: message.trim().to_owned(), raw })
 }
 #[tauri::command]
-fn package_pids(serial: String, package: String) -> Result<Vec<u32>, String> {
-    let output = adb(&["-s", &serial, "shell", "pidof", &package])?;
+fn package_pids(app: AppHandle, serial: String, package: String) -> Result<Vec<u32>, String> {
+    let output = adb(&app, &["-s", &serial, "shell", "pidof", &package])?;
     if !output.status.success() { return Ok(Vec::new()); }
     Ok(String::from_utf8_lossy(&output.stdout).split_whitespace().filter_map(|pid| pid.parse().ok()).collect())
 }
@@ -146,12 +182,35 @@ fn stop_logcat(process: State<'_, LogcatProcess>) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceUsage {
+    cpu_percent: f32,
+    memory_bytes: u64,
+}
+
+#[tauri::command]
+fn resource_usage(sampler: State<'_, ResourceSampler>) -> Result<ResourceUsage, String> {
+    let pid = get_current_pid().map_err(|error| error.to_string())?;
+    let mut system = sampler.0.lock().map_err(|_| "Sampler resource tidak tersedia".to_owned())?;
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        false,
+        ProcessRefreshKind::nothing().with_cpu().with_memory(),
+    );
+    let process = system.process(pid).ok_or_else(|| "Proses aplikasi belum tersedia".to_owned())?;
+    Ok(ResourceUsage { cpu_percent: process.cpu_usage(), memory_bytes: process.memory() })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(LogcatProcess::default())
+        .manage(ResourceSampler(Mutex::new(System::new())))
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat])
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_store::Builder::new().build())
+        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat, resource_usage, get_adb_path, set_adb_path])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
