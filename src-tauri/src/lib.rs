@@ -1,16 +1,21 @@
 use serde::Serialize;
-use std::io::{BufRead, BufReader};
+use std::fs::OpenOptions;
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Instant;
 use sysinfo::{get_current_pid, ProcessRefreshKind, ProcessesToUpdate, System};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_store::StoreExt;
 
 #[derive(Default)]
 struct LogcatProcess(Mutex<Option<Child>>);
 struct ResourceSampler(Mutex<System>);
+
+fn runs_dir(app: &AppHandle) -> PathBuf {
+    app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -30,6 +35,15 @@ struct LogEntry {
     message: String,
     raw: String,
 }
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogBatch {
+    entries: Vec<LogEntry>,
+    batch_start_ms: u128,
+    batch_end_ms: u128,
+}
+
 
 fn adb_path(app: &AppHandle) -> Result<PathBuf, String> {
     let store = app.store("settings.json").map_err(|error| error.to_string())?;
@@ -133,22 +147,30 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
             });
         }
         let reader = BufReader::new(stdout);
-        let mut batch = Vec::with_capacity(100);
+        let mut batch: Vec<LogEntry> = Vec::with_capacity(100);
+        let mut batch_start = Instant::now();
         let mut last_emit = Instant::now();
+        let mut first_line = true;
         for line in reader.lines() {
             match line {
                 Ok(raw) => {
+                    if first_line { first_line = false; }
                     if let Some(entry) = parse_log_line(raw) { batch.push(entry); }
                     if batch.len() >= 100 || (!batch.is_empty() && last_emit.elapsed().as_millis() >= 50) {
-                        let _ = app.emit("log-batch", &batch);
+                        let payload = LogBatch { entries: batch.clone(), batch_start_ms: batch_start.elapsed().as_millis(), batch_end_ms: batch_start.elapsed().as_millis() };
+                        let _ = app.emit("log-batch", &payload);
                         batch.clear();
+                        batch_start = Instant::now();
                         last_emit = Instant::now();
                     }
                 }
                 Err(error) => { let _ = app.emit("logcat-error", error.to_string()); break; }
             }
         }
-        if !batch.is_empty() { let _ = app.emit("log-batch", batch); }
+        if !batch.is_empty() {
+            let payload = LogBatch { entries: batch, batch_start_ms: batch_start.elapsed().as_millis(), batch_end_ms: batch_start.elapsed().as_millis() };
+            let _ = app.emit("log-batch", &payload);
+        }
     });
     Ok(())
 }
@@ -202,15 +224,117 @@ fn resource_usage(sampler: State<'_, ResourceSampler>) -> Result<ResourceUsage, 
     Ok(ResourceUsage { cpu_percent: process.cpu_usage(), memory_bytes: process.memory() })
 }
 
+#[derive(Default)]
+struct BenchmarkMetrics(Mutex<BatchStats>);
+
+#[derive(Default)]
+struct BatchStats {
+    batches: u64,
+    total_entries: u64,
+    max_batch_entries: u64,
+    total_batch_parse_ms: u128,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BenchmarkReport {
+    batches: u64,
+    total_entries: u64,
+    max_batch_entries: u64,
+    avg_batch_parse_ms: f64,
+}
+
+#[tauri::command]
+fn benchmark_flush(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Result<(), String> {
+    let stats = {
+        let mut guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
+        std::mem::take(&mut *guard)
+    };
+    if stats.batches == 0 { return Ok(()); }
+    let dir = runs_dir(&app);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join("benchmark_runs.jsonl");
+    let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|error| error.to_string())?;
+    let record = serde_json::json!({
+        "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "batches": stats.batches,
+        "total_entries": stats.total_entries,
+        "max_batch_entries": stats.max_batch_entries,
+        "avg_batch_parse_ms": if stats.batches > 0 { stats.total_batch_parse_ms as f64 / stats.batches as f64 } else { 0.0 },
+    });
+    writeln!(file, "{record}").map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn benchmark_list_runs(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let path = runs_dir(&app).join("benchmark_runs.jsonl");
+    if !path.exists() { return Ok(Vec::new()); }
+    let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    Ok(content.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
+#[tauri::command]
+fn benchmark_reset(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Result<(), String> {
+    let stats = {
+        let mut guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
+        std::mem::take(&mut *guard)
+    };
+    if stats.batches > 0 {
+        let dir = runs_dir(&app);
+        std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+        let path = dir.join("benchmark_runs.jsonl");
+        let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|error| error.to_string())?;
+        let record = serde_json::json!({
+            "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            "batches": stats.batches,
+            "total_entries": stats.total_entries,
+            "max_batch_entries": stats.max_batch_entries,
+            "avg_batch_parse_ms": stats.total_batch_parse_ms as f64 / stats.batches as f64,
+        });
+        writeln!(file, "{record}").map_err(|error| error.to_string())?;
+    }
+    let mut guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
+    *guard = BatchStats::default();
+    Ok(())
+}
+
+#[tauri::command]
+fn benchmark_record(
+    metrics: State<'_, BenchmarkMetrics>,
+    entries: u64,
+    batch_parse_ms: u128,
+) -> Result<(), String> {
+    let mut guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
+    guard.batches += 1;
+    guard.total_entries += entries;
+    guard.max_batch_entries = guard.max_batch_entries.max(entries);
+    guard.total_batch_parse_ms += batch_parse_ms;
+    Ok(())
+}
+
+#[tauri::command]
+fn benchmark_report(metrics: State<'_, BenchmarkMetrics>) -> Result<BenchmarkReport, String> {
+    let guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
+    Ok(BenchmarkReport {
+        batches: guard.batches,
+        total_entries: guard.total_entries,
+        max_batch_entries: guard.max_batch_entries,
+        avg_batch_parse_ms: if guard.batches > 0 { guard.total_batch_parse_ms as f64 / guard.batches as f64 } else { 0.0 },
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(LogcatProcess::default())
         .manage(ResourceSampler(Mutex::new(System::new())))
+        .manage(BenchmarkMetrics::default())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat, resource_usage, get_adb_path, set_adb_path])
+        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat, resource_usage, get_adb_path, set_adb_path, benchmark_reset, benchmark_record, benchmark_report, benchmark_flush, benchmark_list_runs])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }

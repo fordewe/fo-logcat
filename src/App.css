@@ -113,6 +113,17 @@ kbd { color: #777e8a; border: 1px solid #373b44; border-radius: 4px; padding: 1p
 .settings-error { margin: 10px 0 0; color: #f08e97; font-size: 11px; }
 .settings-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
 .status-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: #d5a856; }
+.harness-panel { display: flex; align-items: center; gap: 18px; padding: 10px 22px; border-bottom: 1px solid #292c33; background: #1b1e24; }
+.harness-heading { display: flex; align-items: center; gap: 10px; color: #838b98; font-size: 9px; font-weight: 700; letter-spacing: .9px; }
+.harness-heading button { border: 0; background: transparent; color: #9299a5; font-size: 18px; cursor: pointer; }
+.harness-grid { display: flex; gap: 14px; }
+.harness-grid > div { display: flex; flex-direction: column; gap: 4px; }
+.harness-grid > div > span:first-child { color: #737b88; font-size: 9px; font-weight: 700; letter-spacing: .8px; }
+.harness-grid code { color: #c8cdd6; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; font-variant-numeric: tabular-nums; }
+.harness-history { display: flex; flex-direction: column; gap: 6px; max-width: 400px; }
+.harness-history > span { color: #737b88; font-size: 9px; font-weight: 700; letter-spacing: .8px; }
+.harness-history ul { margin: 0; padding: 0; list-style: none; max-height: 90px; overflow-y: auto; }
+.harness-history li { color: #c8cdd6; font: 10px/1.6 ui-monospace, SFMono-Regular, Menlo, monospace; }
 
 @media (max-width: 900px) {
   .topbar, .toolbar { padding-right: 14px; padding-left: 14px; gap: 11px; }

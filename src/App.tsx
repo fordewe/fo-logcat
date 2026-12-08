@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import "./App.css";
 
@@ -8,6 +9,9 @@ type Level = "Verbose" | "Debug" | "Info" | "Warn" | "Error";
 type Device = { serial: string; state: string; model: string | null };
 type LogEntry = { time: string; pid: number; level: Level; tag: string; message: string; raw: string };
 type ResourceUsage = { cpuPercent: number; memoryBytes: number };
+type LogBatch = { entries: LogEntry[]; batchStartMs: number; batchEndMs: number };
+type BenchmarkReport = { batches: number; totalEntries: number; maxBatchEntries: number; avgBatchParseMs: number };
+type BenchmarkRun = { ts: number; batches: number; totalEntries: number; maxBatchEntries: number; avgBatchParseMs: number };
 const levels: Level[] = ["Verbose", "Debug", "Info", "Warn", "Error"];
 const LOG_ROW_HEIGHT = 37;
 
@@ -30,7 +34,9 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [adbPath, setAdbPath] = useState("");
   const [settingsError, setSettingsError] = useState("");
-
+  const [benchmarkReport, setBenchmarkReport] = useState<BenchmarkReport | null>(null);
+  const [harnessOpen, setHarnessOpen] = useState(false);
+  const [harnessRuns, setHarnessRuns] = useState<BenchmarkRun[]>([]);
   const [packagePids, setPackagePids] = useState<number[]>([]);
   const [resources, setResources] = useState<ResourceUsage | null>(null);
   const pausedRef = useRef(false);
@@ -42,6 +48,7 @@ function App() {
   const [viewportHeight, setViewportHeight] = useState(600);
   useEffect(() => {
     void invoke<string | null>("get_adb_path").then((path) => setAdbPath(path ?? "")).catch((reason) => setSettingsError(String(reason)));
+    void refreshHarnessHistory();
   }, []);
   const matchingPackages = useMemo(() => {
     const search = packageSearch.trim().toLowerCase();
@@ -91,10 +98,11 @@ function App() {
       }
     };
     void Promise.all([
-      listen<LogEntry[]>("log-batch", ({ payload }) => {
-        if (pausedRef.current || payload.length === 0) return;
+      listen<LogBatch>("log-batch", ({ payload }) => {
+        if (pausedRef.current || payload.entries.length === 0) return;
+        void invoke("benchmark_record", { entries: payload.entries.length, batchParseMs: payload.batchStartMs }).catch(() => {});
         const pending = pendingLogsRef.current;
-        pending.push(...payload);
+        pending.push(...payload.entries);
         if (pending.length > 500) pending.splice(0, pending.length - 500);
         if (logFlushTimerRef.current === null) {
           logFlushTimerRef.current = window.setTimeout(() => {
@@ -118,6 +126,7 @@ function App() {
       logFlushTimerRef.current = null;
       pendingLogsRef.current = [];
       void invoke("stop_logcat");
+      void invoke("benchmark_flush").catch(() => {});
     };
   }, []);
 
@@ -152,7 +161,7 @@ function App() {
   }
 
   async function browseAdbPath() {
-    const selection = await open({ multiple: false, directory: false, title: "Pilih executable ADB" });
+    const selection = await openDialog({ multiple: false, directory: false, title: "Pilih executable ADB" });
     if (typeof selection === "string") await saveAdbPath(selection);
   }
 
@@ -197,23 +206,111 @@ function App() {
       .then(setPackagePids).catch((reason) => setError(String(reason)));
   }, [device, selectedPackage]);
 
-  const filteredLogs = useMemo(() => {
-    const clauses = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    return logs.filter((log) => {
-      if (levels.indexOf(log.level) < levels.indexOf(minimumLevel)) return false;
-      if (selectedPackage && !packagePids.includes(log.pid)) return false;
-      return clauses.every((clause) => {
-        const [field, ...rest] = clause.split(":");
-        const value = rest.join(":");
-        if (!value) return `${log.tag} ${log.message} ${log.raw}`.toLowerCase().includes(clause);
-        if (field === "tag") return log.tag.toLowerCase().includes(value);
-        if (field === "level") return log.level.toLowerCase() === value || log.level.toLowerCase().startsWith(value);
-        if (field === "package") return selectedPackage.toLowerCase().includes(value);
-        return clause.split(":").every((part) => `${log.tag} ${log.message} ${log.raw}`.toLowerCase().includes(part));
-      });
+  type FilterClause = { negate: boolean; field: string; op: ":" | "~:" | ":=" | ">=" | "<=" | ">" | "<=" ; value: string; raw: string };
+
+  function parseFilterQuery(raw: string): FilterClause[] {
+    // Split on whitespace but keep quoted values together
+    const tokens = raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
+    return tokens.filter(Boolean).map((token) => {
+      let negate = false;
+      let s = token;
+      if (s.startsWith("-") && s.length > 1 && s[1] !== "-") { negate = true; s = s.slice(1); }
+      const fieldMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)(~:|:=|>=|<=|:)/.exec(s);
+      if (!fieldMatch) return { negate, field: "", op: ":" as const, value: s.toLowerCase(), raw: token };
+      const field = fieldMatch[1].toLowerCase();
+      const op = fieldMatch[2] as FilterClause["op"];
+      let value = s.slice(fieldMatch[0].length);
+      value = value.replace(/^["']|["']$/g, "").toLowerCase();
+      return { negate, field, op, value, raw: token };
     });
-  }, [logs, minimumLevel, query, selectedPackage, packagePids]);
-  const firstVisibleLog = Math.max(0, Math.floor(scrollTop / LOG_ROW_HEIGHT) - 8);
+  }
+
+  function levelRank(level: string): number { const i = levels.indexOf(level as Level); return i === -1 ? -1 : i; }
+
+  function matchClause(log: LogEntry, clause: FilterClause, selectedPackage: string): boolean {
+    const tagLc = log.tag.toLowerCase();
+    const msgLc = log.message.toLowerCase();
+    const rawLc = log.raw.toLowerCase();
+    let result = false;
+    if (!clause.field) {
+      result = tagLc.includes(clause.value) || msgLc.includes(clause.value) || rawLc.includes(clause.value);
+    } else if (clause.field === "tag") {
+      if (clause.op === "~:") { try { result = new RegExp(clause.value, "i").test(log.tag); } catch { result = tagLc.includes(clause.value); } }
+      else if (clause.op === ":=") result = tagLc === clause.value;
+      else result = tagLc.includes(clause.value);
+    } else if (clause.field === "level") {
+      const logRank = levelRank(log.level);
+      const targetRank = levelRank(clause.value.charAt(0).toUpperCase() + clause.value.slice(1));
+      if (clause.op === ">=") result = logRank >= targetRank;
+      else if (clause.op === "<=") result = logRank <= targetRank;
+      else if (clause.op === ">") result = logRank > targetRank;
+      else if (clause.op === ":=") result = log.level.toLowerCase() === clause.value;
+      else result = log.level.toLowerCase() === clause.value || log.level.toLowerCase().startsWith(clause.value);
+    } else if (clause.field === "is") {
+      if (clause.value === "crash") result = log.level === "Error" && (rawLc.includes("fatal exception") || rawLc.includes("force finishing") || rawLc.includes("androidruntime") || msgLc.includes("fatal"));
+      else if (clause.value === "error") result = log.level === "Error";
+      else if (clause.value === "warn") result = log.level === "Warn" || log.level === "Error";
+      else result = rawLc.includes(clause.value);
+    } else if (clause.field === "package") {
+      result = selectedPackage.toLowerCase().includes(clause.value);
+    } else if (clause.field === "message") {
+      if (clause.op === "~:") { try { result = new RegExp(clause.value, "i").test(log.message); } catch { result = msgLc.includes(clause.value); } }
+      else result = msgLc.includes(clause.value);
+    } else {
+      result = clause.raw.toLowerCase().split(":").every((part) => tagLc.includes(part) || msgLc.includes(part) || rawLc.includes(part));
+    }
+    return clause.negate ? !result : result;
+  }
+
+  function matchesFilter(log: LogEntry, rawQuery: string, selectedPackage: string): boolean {
+    const q = rawQuery.trim();
+    if (!q) return true;
+    const orGroups = q.split(/\s*\|\s*/);
+    return orGroups.some((group) => parseFilterQuery(group).every((clause) => matchClause(log, clause, selectedPackage)));
+  }
+
+   const filteredLogs = useMemo(() => {
+     return logs.filter((log) => {
+       if (levels.indexOf(log.level) < levels.indexOf(minimumLevel)) return false;
+       if (selectedPackage && !packagePids.includes(log.pid)) return false;
+       return matchesFilter(log, query, selectedPackage);
+     });
+   }, [logs, minimumLevel, query, selectedPackage, packagePids]);
+
+   const [exporting, setExporting] = useState(false);
+   async function exportLogs() {
+     if (filteredLogs.length === 0) { setError("Tidak ada log untuk diekspor."); return; }
+     setExporting(true);
+     try {
+       const selection = await openDialog({ directory: false, title: "Export logcat", filters: [{ name: "JSONL", extensions: ["jsonl"] }] });
+       if (typeof selection !== "string") return;
+       const lines = filteredLogs.map((log) => JSON.stringify(log)).join("\n");
+       await writeTextFile(selection, lines);
+     } catch (reason) { setError(String(reason)); }
+     finally { setExporting(false); }
+   }
+
+   async function resetHarness() {
+     try { await invoke("benchmark_reset"); setBenchmarkReport(null); void refreshHarnessHistory(); }
+     catch (reason) { setError(String(reason)); }
+   }
+
+   async function refreshHarnessReport() {
+     try {
+       const report = await invoke<BenchmarkReport>("benchmark_report");
+       setBenchmarkReport(report);
+       setHarnessOpen(true);
+     } catch (reason) { setError(String(reason)); }
+   }
+
+   async function refreshHarnessHistory() {
+     try {
+       const runs = await invoke<BenchmarkRun[]>("benchmark_list_runs");
+       setHarnessRuns(runs);
+     } catch (reason) { setError(String(reason)); }
+   }
+
+   const firstVisibleLog = Math.max(0, Math.floor(scrollTop / LOG_ROW_HEIGHT) - 8);
   const visibleCount = Math.ceil(viewportHeight / LOG_ROW_HEIGHT) + 16;
   const visibleLogs = filteredLogs.slice(firstVisibleLog, firstVisibleLog + visibleCount);
   const afterVisibleCount = Math.max(0, filteredLogs.length - firstVisibleLog - visibleLogs.length);
@@ -229,7 +326,7 @@ function App() {
       </header>
 
       <section className="toolbar" aria-label="Kontrol log">
-        <label className="search-box"><span className="search-icon">⌕</span><input aria-label="Filter logcat" placeholder="Filter logcat… (contoh: tag:OkHttp level:error)" value={query} onChange={(event) => setQuery(event.target.value)} /><kbd>⌘ K</kbd></label>
+        <label className="search-box" title="Syntax: tag:xxx (contains) | tag~:regex | tag:=exact | level:>=Error | level:Error | is:crash | is:error | -tag:Ads (NOT) | tag:A | tag:B | message:xxx. See PLAN_JALUR_A.md"><span className="search-icon">⌕</span><input aria-label="Filter logcat" placeholder="tag:OkHttp level:>=Warn | -tag:Ads | is:crash" value={query} onChange={(event) => setQuery(event.target.value)} /><kbd>⌘ K</kbd></label>
         <span className="toolbar-divider" />
         <label className="level-select"><span>LEVEL</span><select value={minimumLevel} onChange={(event) => setMinimumLevel(event.target.value as Level)}>{levels.map((level) => <option key={level}>{level}</option>)}</select></label>
         <div className="package-select">
@@ -249,7 +346,24 @@ function App() {
         <div className="toolbar-spacer" />
         <button className={`toolbar-button ${isPaused ? "active" : ""}`} onClick={() => void togglePause()}><span>{isPaused ? "▶" : "Ⅱ"}</span>{isPaused ? "Resume" : "Pause"}</button>
         <button className="toolbar-button" onClick={() => { setLogs([]); setSelectedLog(null); }}><span>⌫</span> Clear</button>
+        <button className="toolbar-button" disabled={filteredLogs.length === 0 || exporting} onClick={() => void exportLogs()} title="Export filtered logs as JSONL"><span>⤓</span>{exporting ? "Exporting…" : "Export"}</button>
+        <button className="toolbar-button" onClick={() => void refreshHarnessReport()} title="Lihat hasil benchmark harness"><span>⏱</span> Harness</button>
       </section>
+
+      {harnessOpen && benchmarkReport && <div className="harness-panel" role="region" aria-label="Benchmark harness">
+        <div className="harness-heading"><span>HARNESS</span><button aria-label="Tutup harness" onClick={() => setHarnessOpen(false)}>×</button></div>
+        <div className="harness-grid">
+          <div><span>BATCHES</span><code>{benchmarkReport.batches}</code></div>
+          <div><span>ENTRIES</span><code>{benchmarkReport.totalEntries}</code></div>
+          <div><span>MAX BATCH</span><code>{benchmarkReport.maxBatchEntries}</code></div>
+          <div><span>AVG PARSE (ms)</span><code>{benchmarkReport.avgBatchParseMs.toFixed(2)}</code></div>
+        </div>
+        {harnessRuns.length > 0 && <div className="harness-history">
+          <span>RIWAYAT RUN</span>
+          <ul>{harnessRuns.map((run, index) => <li key={index}>{new Date(run.ts * 1000).toLocaleTimeString()} — batches {run.batches}, entries {run.totalEntries}, avg {run.avgBatchParseMs.toFixed(2)} ms</li>)}</ul>
+        </div>}
+        <button className="toolbar-button" onClick={() => void resetHarness()}><span>↺</span> Reset</button>
+      </div>}
 
       {error && <div className="error-banner" role="alert">{error}</div>}
       <section className="log-panel" aria-label="Daftar log">
