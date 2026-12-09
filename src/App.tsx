@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import "./App.css";
@@ -9,7 +9,7 @@ type Level = "Verbose" | "Debug" | "Info" | "Warn" | "Error";
 type Device = { serial: string; state: string; model: string | null };
 type LogEntry = { time: string; pid: number; level: Level; tag: string; message: string; raw: string };
 type ResourceUsage = { cpuPercent: number; memoryBytes: number };
-type LogBatch = { entries: LogEntry[]; batchStartMs: number; batchEndMs: number };
+type LogBatch = { entries: LogEntry[]; batchParseMs: number; batchIntervalMs: number };
 type BenchmarkReport = { batches: number; totalEntries: number; maxBatchEntries: number; avgBatchParseMs: number };
 type BenchmarkRun = { ts: number; batches: number; totalEntries: number; maxBatchEntries: number; avgBatchParseMs: number };
 const levels: Level[] = ["Verbose", "Debug", "Info", "Warn", "Error"];
@@ -100,7 +100,7 @@ function App() {
     void Promise.all([
       listen<LogBatch>("log-batch", ({ payload }) => {
         if (pausedRef.current || payload.entries.length === 0) return;
-        void invoke("benchmark_record", { entries: payload.entries.length, batchParseMs: payload.batchStartMs }).catch(() => {});
+        void invoke("benchmark_record", { entries: payload.entries.length, batchParseMs: payload.batchParseMs }).catch(() => {});
         const pending = pendingLogsRef.current;
         pending.push(...payload.entries);
         if (pending.length > 500) pending.splice(0, pending.length - 500);
@@ -206,28 +206,58 @@ function App() {
       .then(setPackagePids).catch((reason) => setError(String(reason)));
   }, [device, selectedPackage]);
 
-  type FilterClause = { negate: boolean; field: string; op: ":" | "~:" | ":=" | ">=" | "<=" | ">" | "<=" ; value: string; raw: string };
+  type FilterClause = { negate: boolean; field: string; op: ":" | "~:" | ":=" | ">=" | "<=" | ">" | "<" ; value: string; raw: string };
+
+  function splitOrGroups(query: string): string[] {
+    // Split on `|` only at top level (not inside () or quotes)
+    const groups: string[] = [];
+    let current = "";
+    let depth = 0;
+    let inQuote: string | null = null;
+    for (let i = 0; i < query.length; i++) {
+      const ch = query[i];
+      if (inQuote) {
+        current += ch;
+        if (ch === inQuote) inQuote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inQuote = ch; current += ch; continue; }
+      if (ch === "(") { depth++; current += ch; continue; }
+      if (ch === ")") { depth--; current += ch; continue; }
+      if (ch === "|" && depth === 0) {
+        if (current.trim()) groups.push(current.trim());
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    if (current.trim()) groups.push(current.trim());
+    return groups.length ? groups : [query];
+  }
 
   function parseFilterQuery(raw: string): FilterClause[] {
-    // Split on whitespace but keep quoted values together
     const tokens = raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
     return tokens.filter(Boolean).map((token) => {
       let negate = false;
       let s = token;
       if (s.startsWith("-") && s.length > 1 && s[1] !== "-") { negate = true; s = s.slice(1); }
       const fieldMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)(~:|:=|>=|<=|:)/.exec(s);
-      if (!fieldMatch) return { negate, field: "", op: ":" as const, value: s.toLowerCase(), raw: token };
+      if (!fieldMatch) {
+        const value = s.replace(/^["']|["']$/g, "").toLowerCase();
+        return { negate, field: "", op: ":" as const, value, raw: token };
+      }
       const field = fieldMatch[1].toLowerCase();
       const op = fieldMatch[2] as FilterClause["op"];
-      let value = s.slice(fieldMatch[0].length);
-      value = value.replace(/^["']|["']$/g, "").toLowerCase();
+      let value = s.slice(fieldMatch[0].length).replace(/^["']|["']$/g, "");
+      // Keep original case for regex; lowercase for include/compare
+      if (op !== "~:") value = value.toLowerCase();
       return { negate, field, op, value, raw: token };
     });
   }
 
   function levelRank(level: string): number { const i = levels.indexOf(level as Level); return i === -1 ? -1 : i; }
 
-  function matchClause(log: LogEntry, clause: FilterClause, selectedPackage: string): boolean {
+  function matchClause(log: LogEntry, clause: FilterClause): boolean {
     const tagLc = log.tag.toLowerCase();
     const msgLc = log.message.toLowerCase();
     const rawLc = log.raw.toLowerCase();
@@ -236,7 +266,7 @@ function App() {
       result = tagLc.includes(clause.value) || msgLc.includes(clause.value) || rawLc.includes(clause.value);
     } else if (clause.field === "tag") {
       if (clause.op === "~:") { try { result = new RegExp(clause.value, "i").test(log.tag); } catch { result = tagLc.includes(clause.value); } }
-      else if (clause.op === ":=") result = tagLc === clause.value;
+      else if (clause.op === ":=") result = tagLc === clause.value.toLowerCase();
       else result = tagLc.includes(clause.value);
     } else if (clause.field === "level") {
       const logRank = levelRank(log.level);
@@ -244,15 +274,14 @@ function App() {
       if (clause.op === ">=") result = logRank >= targetRank;
       else if (clause.op === "<=") result = logRank <= targetRank;
       else if (clause.op === ">") result = logRank > targetRank;
-      else if (clause.op === ":=") result = log.level.toLowerCase() === clause.value;
-      else result = log.level.toLowerCase() === clause.value || log.level.toLowerCase().startsWith(clause.value);
+      else if (clause.op === "<") result = logRank < targetRank;
+      else if (clause.op === ":=") result = log.level.toLowerCase() === clause.value.toLowerCase();
+      else result = log.level.toLowerCase() === clause.value.toLowerCase() || log.level.toLowerCase().startsWith(clause.value.toLowerCase());
     } else if (clause.field === "is") {
       if (clause.value === "crash") result = log.level === "Error" && (rawLc.includes("fatal exception") || rawLc.includes("force finishing") || rawLc.includes("androidruntime") || msgLc.includes("fatal"));
       else if (clause.value === "error") result = log.level === "Error";
       else if (clause.value === "warn") result = log.level === "Warn" || log.level === "Error";
       else result = rawLc.includes(clause.value);
-    } else if (clause.field === "package") {
-      result = selectedPackage.toLowerCase().includes(clause.value);
     } else if (clause.field === "message") {
       if (clause.op === "~:") { try { result = new RegExp(clause.value, "i").test(log.message); } catch { result = msgLc.includes(clause.value); } }
       else result = msgLc.includes(clause.value);
@@ -262,18 +291,20 @@ function App() {
     return clause.negate ? !result : result;
   }
 
-  function matchesFilter(log: LogEntry, rawQuery: string, selectedPackage: string): boolean {
+  function matchesFilter(log: LogEntry, rawQuery: string): boolean {
     const q = rawQuery.trim();
     if (!q) return true;
-    const orGroups = q.split(/\s*\|\s*/);
-    return orGroups.some((group) => parseFilterQuery(group).every((clause) => matchClause(log, clause, selectedPackage)));
+    const orGroups = splitOrGroups(q);
+    return orGroups.some((group) => parseFilterQuery(group).every((clause) => matchClause(log, clause)));
   }
+
+
 
    const filteredLogs = useMemo(() => {
      return logs.filter((log) => {
        if (levels.indexOf(log.level) < levels.indexOf(minimumLevel)) return false;
        if (selectedPackage && !packagePids.includes(log.pid)) return false;
-       return matchesFilter(log, query, selectedPackage);
+       return matchesFilter(log, query);
      });
    }, [logs, minimumLevel, query, selectedPackage, packagePids]);
 
@@ -282,7 +313,7 @@ function App() {
      if (filteredLogs.length === 0) { setError("Tidak ada log untuk diekspor."); return; }
      setExporting(true);
      try {
-       const selection = await openDialog({ directory: false, title: "Export logcat", filters: [{ name: "JSONL", extensions: ["jsonl"] }] });
+       const selection = await save({ title: "Export logcat", filters: [{ name: "JSONL", extensions: ["jsonl"] }] });
        if (typeof selection !== "string") return;
        const lines = filteredLogs.map((log) => JSON.stringify(log)).join("\n");
        await writeTextFile(selection, lines);

@@ -13,8 +13,8 @@ use tauri_plugin_store::StoreExt;
 struct LogcatProcess(Mutex<Option<Child>>);
 struct ResourceSampler(Mutex<System>);
 
-fn runs_dir(app: &AppHandle) -> PathBuf {
-    app.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."))
+fn runs_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|error| error.to_string())
 }
 
 #[derive(Serialize)]
@@ -40,8 +40,8 @@ struct LogEntry {
 #[serde(rename_all = "camelCase")]
 struct LogBatch {
     entries: Vec<LogEntry>,
-    batch_start_ms: u128,
-    batch_end_ms: u128,
+    batch_parse_ms: u128,
+    batch_interval_ms: u128,
 }
 
 
@@ -148,19 +148,19 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
         }
         let reader = BufReader::new(stdout);
         let mut batch: Vec<LogEntry> = Vec::with_capacity(100);
-        let mut batch_start = Instant::now();
+        let mut batch_parse_start = Instant::now();
         let mut last_emit = Instant::now();
-        let mut first_line = true;
         for line in reader.lines() {
             match line {
                 Ok(raw) => {
-                    if first_line { first_line = false; }
                     if let Some(entry) = parse_log_line(raw) { batch.push(entry); }
                     if batch.len() >= 100 || (!batch.is_empty() && last_emit.elapsed().as_millis() >= 50) {
-                        let payload = LogBatch { entries: batch.clone(), batch_start_ms: batch_start.elapsed().as_millis(), batch_end_ms: batch_start.elapsed().as_millis() };
+                        let parse_ms = batch_parse_start.elapsed().as_millis();
+                        let interval_ms = last_emit.elapsed().as_millis();
+                        let payload = LogBatch { entries: std::mem::take(&mut batch), batch_parse_ms: parse_ms, batch_interval_ms: interval_ms };
                         let _ = app.emit("log-batch", &payload);
-                        batch.clear();
-                        batch_start = Instant::now();
+                        batch = Vec::with_capacity(100);
+                        batch_parse_start = Instant::now();
                         last_emit = Instant::now();
                     }
                 }
@@ -168,7 +168,9 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
             }
         }
         if !batch.is_empty() {
-            let payload = LogBatch { entries: batch, batch_start_ms: batch_start.elapsed().as_millis(), batch_end_ms: batch_start.elapsed().as_millis() };
+            let parse_ms = batch_parse_start.elapsed().as_millis();
+            let interval_ms = last_emit.elapsed().as_millis();
+            let payload = LogBatch { entries: std::mem::take(&mut batch), batch_parse_ms: parse_ms, batch_interval_ms: interval_ms };
             let _ = app.emit("log-batch", &payload);
         }
     });
@@ -251,7 +253,7 @@ fn benchmark_flush(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Resu
         std::mem::take(&mut *guard)
     };
     if stats.batches == 0 { return Ok(()); }
-    let dir = runs_dir(&app);
+    let dir = runs_dir(&app)?;
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let path = dir.join("benchmark_runs.jsonl");
     let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|error| error.to_string())?;
@@ -260,7 +262,7 @@ fn benchmark_flush(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Resu
         "batches": stats.batches,
         "total_entries": stats.total_entries,
         "max_batch_entries": stats.max_batch_entries,
-        "avg_batch_parse_ms": if stats.batches > 0 { stats.total_batch_parse_ms as f64 / stats.batches as f64 } else { 0.0 },
+        "avg_batch_parse_ms": stats.total_batch_parse_ms as f64 / stats.batches as f64,
     });
     writeln!(file, "{record}").map_err(|error| error.to_string())?;
     Ok(())
@@ -268,7 +270,7 @@ fn benchmark_flush(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Resu
 
 #[tauri::command]
 fn benchmark_list_runs(app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
-    let path = runs_dir(&app).join("benchmark_runs.jsonl");
+    let path = runs_dir(&app)?.join("benchmark_runs.jsonl");
     if !path.exists() { return Ok(Vec::new()); }
     let content = std::fs::read_to_string(&path).map_err(|error| error.to_string())?;
     Ok(content.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
@@ -281,7 +283,7 @@ fn benchmark_reset(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Resu
         std::mem::take(&mut *guard)
     };
     if stats.batches > 0 {
-        let dir = runs_dir(&app);
+        let dir = runs_dir(&app)?;
         std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
         let path = dir.join("benchmark_runs.jsonl");
         let mut file = OpenOptions::new().create(true).append(true).open(&path).map_err(|error| error.to_string())?;
@@ -294,8 +296,6 @@ fn benchmark_reset(app: AppHandle, metrics: State<'_, BenchmarkMetrics>) -> Resu
         });
         writeln!(file, "{record}").map_err(|error| error.to_string())?;
     }
-    let mut guard = metrics.0.lock().map_err(|_| "Harness state rusak".to_owned())?;
-    *guard = BatchStats::default();
     Ok(())
 }
 
