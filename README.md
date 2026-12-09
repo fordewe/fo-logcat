@@ -20,6 +20,10 @@ npm run tauri:dev:clean
 
 Gunakan `npm run tauri:dev:clean` untuk development atau `npm run tauri:build:clean` untuk membuat bundle lalu menghapus `src-tauri/target`. Cleanup berjalan setelah command selesai, termasuk ketika gagal; build berikutnya mengompilasi ulang Rust dan bisa lebih lambat. Jika ingin menyimpan cache agar rebuild cepat, jalankan `npm run tauri dev` atau `npm run tauri build` seperti biasa.
 
+## Debug logs
+
+`tauri-plugin-log` menulis log level Debug ke stdout, console WebView (lewat `attachConsole`), dan file `fo-logcat.log` di direktori log aplikasi. Lokasi macOS: `~/Library/Logs/com.fo.logcat/fo-logcat.log`; Windows/Linux mengikuti direktori log Tauri untuk identifier `com.fo.logcat`. File dibatasi 5 MB dan menyimpan satu rotasi lama. Logcat tidak dicatat per baris—hanya siklus start/stop dan perubahan konfigurasi—supaya tidak mengganggu pengukuran benchmark.
+
 
 ## Benchmark (Jalur A)
 

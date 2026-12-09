@@ -70,8 +70,10 @@ fn set_adb_path(app: AppHandle, path: Option<String>) -> Result<(), String> {
     }
     let store = app.store("settings.json").map_err(|error| error.to_string())?;
     if let Some(path) = path.filter(|path| !path.trim().is_empty()) {
+        log::info!("ADB path set to {path}");
         store.set("adbPath", path);
     } else {
+        log::info!("ADB path reset to PATH lookup");
         store.delete("adbPath");
     }
     store.save().map_err(|error| error.to_string())
@@ -117,6 +119,7 @@ fn list_packages(app: AppHandle, serial: String) -> Result<Vec<String>, String> 
 
 #[tauri::command]
 fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess>) -> Result<(), String> {
+    log::debug!("starting logcat for {serial}");
     let mut child_slot = process.0.lock().map_err(|_| "Status proses logcat rusak".to_owned())?;
     if let Some(mut child) = child_slot.take() {
         let _ = child.kill();
@@ -130,6 +133,7 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
         .map_err(|error| format!("Gagal memulai adb logcat: {error}. Periksa lokasi ADB di Settings."))?;
     let stdout = child.stdout.take().ok_or_else(|| "Tidak dapat membaca output logcat".to_owned())?;
     let stderr = child.stderr.take();
+    log::info!("logcat stream active for {serial}");
     *child_slot = Some(child);
     drop(child_slot);
 
@@ -202,7 +206,11 @@ fn package_pids(app: AppHandle, serial: String, package: String) -> Result<Vec<u
 #[tauri::command]
 fn stop_logcat(process: State<'_, LogcatProcess>) -> Result<(), String> {
     let mut child_slot = process.0.lock().map_err(|_| "Status proses logcat rusak".to_owned())?;
-    if let Some(mut child) = child_slot.take() { let _ = child.kill(); let _ = child.wait(); }
+    if let Some(mut child) = child_slot.take() {
+        log::info!("logcat stream stopping");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     Ok(())
 }
 
@@ -327,6 +335,18 @@ fn benchmark_report(metrics: State<'_, BenchmarkMetrics>) -> Result<BenchmarkRep
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets([
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir { file_name: None }),
+                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview),
+                ])
+                .level(log::LevelFilter::Debug)
+                .max_file_size(5_000_000)
+                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepOne)
+                .build(),
+        )
         .manage(LogcatProcess::default())
         .manage(ResourceSampler(Mutex::new(System::new())))
         .manage(BenchmarkMetrics::default())
