@@ -3,11 +3,19 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { JsonInspector } from "./JsonInspector";
 import "./App.css";
 
 type Level = "Verbose" | "Debug" | "Info" | "Warn" | "Error";
 type Device = { serial: string; state: string; model: string | null };
-type LogEntry = { time: string; pid: number; level: Level; tag: string; message: string; raw: string };
+type LogEntry = { time: string; pid: number; tid: number; level: Level; tag: string; message: string; raw: string };
+
+/** First line of a (possibly merged multi-line) message, plus how many lines follow it. */
+function summarizeMessage(message: string): { firstLine: string; extraLines: number } {
+  const newlineIndex = message.indexOf("\n");
+  if (newlineIndex === -1) return { firstLine: message, extraLines: 0 };
+  return { firstLine: message.slice(0, newlineIndex), extraLines: message.split("\n").length - 1 };
+}
 type ResourceUsage = { cpuPercent: number; memoryBytes: number };
 type LogBatch = { entries: LogEntry[]; batchParseMs: number; batchIntervalMs: number };
 type BenchmarkReport = { batches: number; totalEntries: number; maxBatchEntries: number; avgBatchParseMs: number };
@@ -402,16 +410,18 @@ function App() {
         <div className="log-list" ref={logListRef} onScroll={handleLogScroll}>
           <div className="virtual-spacer" style={{ height: firstVisibleLog * LOG_ROW_HEIGHT }} />
           {visibleLogs.map((log, index) => <button className={`log-row ${selectedLog === log ? "selected" : ""} ${isPaused ? "paused" : ""}`} key={`${log.time}-${log.pid}-${firstVisibleLog + index}`} style={{ height: LOG_ROW_HEIGHT }} onClick={() => setSelectedLog(selectedLog === log ? null : log)}>
-            <span className="log-time">{log.time}</span><span className="log-pid">{log.pid}</span><span><span className={`level-badge level-${log.level.toLowerCase()}`}>{log.level.slice(0, 1)}</span></span><span className="log-tag">{log.tag}</span><span className={`log-message ${log.level === "Error" ? "error-message" : ""}`}>{log.message}</span>
+            <span className="log-time">{log.time}</span><span className="log-pid">{log.pid}</span><span><span className={`level-badge level-${log.level.toLowerCase()}`}>{log.level.slice(0, 1)}</span></span><span className="log-tag">{log.tag}</span><LogMessageCell message={log.message} isError={log.level === "Error"} />
           </button>)}
           <div className="virtual-spacer" style={{ height: afterVisibleCount * LOG_ROW_HEIGHT }} />
           {filteredLogs.length === 0 && <div className="empty-state">{device ? "Waiting for logs or no logs match this filter." : "Connect an Android device with USB debugging enabled."}</div>}
         </div>
+        <div className="log-overlay">
+        <button className="jump-latest" onClick={() => { const list = logListRef.current; if (list) list.scrollTo({ top: 0, behavior: "smooth" }); }} aria-label="Lompat ke log terbaru"><span aria-hidden="true">↑</span> Terbaru</button>
         {selectedLog && <div className="detail-panel">
           <div className="detail-heading"><span>LOG DETAILS</span><button aria-label="Tutup detail" onClick={() => setSelectedLog(null)}>×</button></div>
           <div className="detail-fields">
             <div><span>TIME</span><code>{selectedLog.time}</code></div>
-            <div><span>PID</span><code>{selectedLog.pid}</code></div>
+            <div><span>PID / TID</span><code>{selectedLog.pid} / {selectedLog.tid}</code></div>
             <div><span>LEVEL</span><span className={`level-badge level-${selectedLog.level.toLowerCase()}`}>{selectedLog.level}</span></div>
             <div><span>TAG</span><code>{selectedLog.tag}</code></div>
           </div>
@@ -422,9 +432,10 @@ function App() {
             }).catch(() => setError("Tidak dapat menyalin log ke clipboard."));
           }}>{copiedLog ? "Copied" : "Copy"}</button></div>
           <pre>{selectedLog.message}</pre>
+          <JsonInspector message={selectedLog.message} onError={setError} />
         </div>}
+        </div>
         <div className="empty-watermark" aria-hidden="true">⌁</div>
-        <button className="jump-latest" onClick={() => { const list = logListRef.current; if (list) list.scrollTo({ top: 0, behavior: "smooth" }); }} aria-label="Lompat ke log terbaru"><span aria-hidden="true">↑</span> Terbaru</button>
       </section>
       {settingsOpen && <div className="settings-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) setSettingsOpen(false); }}>
         <section className="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="settings-title">
@@ -440,6 +451,14 @@ function App() {
       <footer className="statusbar"><span><span className="status-dot" /> {connected ? "Connected · Android Debug Bridge" : error ? "ADB unavailable" : "Waiting for device"}</span><span>{filteredLogs.length} lines</span>{resources && <span className="resource-usage" title="Penggunaan proses utama fo-logcat (sampler 3 detik)">CPU {resources.cpuPercent.toFixed(1)}% · RAM {(resources.memoryBytes / 1024 / 1024).toFixed(0)} MB</span>}<span>UTF-8</span></footer>
     </main>
   );
+}
+
+function LogMessageCell({ message, isError }: { message: string; isError: boolean }) {
+  const { firstLine, extraLines } = summarizeMessage(message);
+  return <span className={`log-message ${isError ? "error-message" : ""}`}>
+    {extraLines > 0 && <span className="line-count-badge" title={`${extraLines + 1} baris digabung`}>+{extraLines}</span>}
+    {firstLine}
+  </span>;
 }
 
 export default App;

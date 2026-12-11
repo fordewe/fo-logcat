@@ -1,10 +1,15 @@
+mod json_inspect;
+mod log_entry;
+
+use log_entry::{decode_line, LogEntry, LogStreamParser};
 use serde::Serialize;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use sysinfo::{get_current_pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_store::StoreExt;
@@ -25,16 +30,8 @@ struct Device {
     model: Option<String>,
 }
 
-#[derive(Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct LogEntry {
-    time: String,
-    pid: u32,
-    level: String,
-    tag: String,
-    message: String,
-    raw: String,
-}
+const BATCH_MAX_ENTRIES: usize = 100;
+const BATCH_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,7 +123,7 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
         let _ = child.wait();
     }
     let mut child = Command::new(adb_path(&app)?)
-        .args(["-s", &serial, "logcat", "-v", "threadtime"])
+        .args(["-s", &serial, "logcat", "-v", "long"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -150,51 +147,59 @@ fn start_logcat(serial: String, app: AppHandle, process: State<'_, LogcatProcess
                 }
             });
         }
-        let reader = BufReader::new(stdout);
-        let mut batch: Vec<LogEntry> = Vec::with_capacity(100);
+        // Lines are read on their own thread so the parser can be flushed on a
+        // timeout: with `-v long` an entry is only known to be complete once the
+        // next header arrives, or when the stream goes quiet.
+        let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        let app_for_read_error = app.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut bytes = Vec::new();
+                match reader.read_until(b'\n', &mut bytes) {
+                    Ok(0) => break,
+                    Ok(_) => if line_tx.send(bytes).is_err() { break },
+                    Err(error) => { let _ = app_for_read_error.emit("logcat-error", error.to_string()); break; }
+                }
+            }
+        });
+        let mut parser = LogStreamParser::default();
+        let mut batch: Vec<LogEntry> = Vec::with_capacity(BATCH_MAX_ENTRIES);
         let mut batch_parse_start = Instant::now();
         let mut last_emit = Instant::now();
-        for line in reader.lines() {
-            match line {
-                Ok(raw) => {
-                    if let Some(entry) = parse_log_line(raw) { batch.push(entry); }
-                    if batch.len() >= 100 || (!batch.is_empty() && last_emit.elapsed().as_millis() >= 50) {
-                        let parse_ms = batch_parse_start.elapsed().as_millis();
-                        let interval_ms = last_emit.elapsed().as_millis();
-                        let payload = LogBatch { entries: std::mem::take(&mut batch), batch_parse_ms: parse_ms, batch_interval_ms: interval_ms };
-                        let _ = app.emit("log-batch", &payload);
-                        batch = Vec::with_capacity(100);
-                        batch_parse_start = Instant::now();
-                        last_emit = Instant::now();
-                    }
+        loop {
+            let is_stream_closed = match line_rx.recv_timeout(BATCH_INTERVAL) {
+                Ok(bytes) => {
+                    batch.extend(parser.push_line(decode_line(&bytes)));
+                    false
                 }
-                Err(error) => { let _ = app.emit("logcat-error", error.to_string()); break; }
+                Err(RecvTimeoutError::Timeout) => { batch.extend(parser.flush()); false }
+                Err(RecvTimeoutError::Disconnected) => { batch.extend(parser.flush()); true }
+            };
+            let is_batch_due = batch.len() >= BATCH_MAX_ENTRIES || last_emit.elapsed() >= BATCH_INTERVAL || is_stream_closed;
+            if !batch.is_empty() && is_batch_due {
+                let payload = LogBatch {
+                    entries: std::mem::replace(&mut batch, Vec::with_capacity(BATCH_MAX_ENTRIES)),
+                    batch_parse_ms: batch_parse_start.elapsed().as_millis(),
+                    batch_interval_ms: last_emit.elapsed().as_millis(),
+                };
+                let _ = app.emit("log-batch", &payload);
+                batch_parse_start = Instant::now();
+                last_emit = Instant::now();
             }
-        }
-        if !batch.is_empty() {
-            let parse_ms = batch_parse_start.elapsed().as_millis();
-            let interval_ms = last_emit.elapsed().as_millis();
-            let payload = LogBatch { entries: std::mem::take(&mut batch), batch_parse_ms: parse_ms, batch_interval_ms: interval_ms };
-            let _ = app.emit("log-batch", &payload);
+            if is_stream_closed { break; }
         }
     });
     Ok(())
 }
 
-fn parse_log_line(raw: String) -> Option<LogEntry> {
-    let mut fields = raw.split_whitespace();
-    let date = fields.next()?;
-    let time = fields.next()?;
-    let pid = fields.next()?.parse().ok()?;
-    let _tid = fields.next()?;
-    let priority = fields.next()?;
-    let level = match priority {
-        "V" => "Verbose", "D" => "Debug", "I" => "Info", "W" => "Warn", "E" | "F" => "Error", _ => return None,
-    };
-    let header_end = raw.find(priority)? + priority.len();
-    let (tag, message) = raw[header_end..].trim().split_once(':')?;
-    Some(LogEntry { time: format!("{date} {time}"), pid, level: level.to_owned(), tag: tag.trim().to_owned(), message: message.trim().to_owned(), raw })
+/// Validates (and if needed cleanses) JSON inside one log message.
+/// Run on demand for the selected log, so the stream path stays untouched.
+#[tauri::command]
+fn inspect_json(message: String) -> Option<json_inspect::JsonInspection> {
+    json_inspect::inspect_json(&message)
 }
+
 #[tauri::command]
 fn package_pids(app: AppHandle, serial: String, package: String) -> Result<Vec<u32>, String> {
     let output = adb(&app, &["-s", &serial, "shell", "pidof", &package])?;
@@ -354,7 +359,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_store::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![list_devices, list_packages, package_pids, start_logcat, stop_logcat, resource_usage, get_adb_path, set_adb_path, benchmark_reset, benchmark_record, benchmark_report, benchmark_flush, benchmark_list_runs])
+        .invoke_handler(tauri::generate_handler![inspect_json, list_devices, list_packages, package_pids, start_logcat, stop_logcat, resource_usage, get_adb_path, set_adb_path, benchmark_reset, benchmark_record, benchmark_report, benchmark_flush, benchmark_list_runs])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
